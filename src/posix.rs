@@ -185,15 +185,11 @@ fn open(
     let (read_half, write_half) = tokio::io::split(for_rw_threads);
     let (read_thread_result_tx, read_thread_result_rx) = tokio::sync::oneshot::channel();
     std::thread::spawn(move || {
-        read_thread_result_tx
-            .send(reader(port, write_half))
-            .unwrap();
+        report_thread_result(read_thread_result_tx, reader(port, write_half));
     });
     let (write_thread_result_tx, write_thread_result_rx) = tokio::sync::oneshot::channel();
     std::thread::spawn(move || {
-        write_thread_result_tx
-            .send(writer(write_port, read_half))
-            .unwrap();
+        report_thread_result(write_thread_result_tx, writer(write_port, read_half));
     });
 
     let (reader_duplex, writer_duplex) = tokio::io::split(duplex);
@@ -205,16 +201,23 @@ fn open(
     })
 }
 
+/// Report a worker's terminal result unless its `SerialStream` was dropped.
+fn report_thread_result(
+    result_tx: tokio::sync::oneshot::Sender<Result<NeverOk, Error>>,
+    result: Result<NeverOk, Error>,
+) {
+    // A closed receiver means the owner deliberately dropped the stream. There
+    // is nowhere to report the result, and shutdown must not panic the worker.
+    let _ = result_tx.send(result);
+}
+
 /// convert our Result type to Result from std::io
 fn to_std_io<T>(res: Result<NeverOk, Error>) -> std::io::Result<T> {
     match res {
         Ok(never) => assert_never!(never),
         Err(e) => match e {
             Error::Io(e) => Err(e),
-            other => Err(std::io::Error::new(
-                std::io::ErrorKind::Other,
-                format!("{other}"),
-            )),
+            other => Err(std::io::Error::other(format!("{other}"))),
         },
     }
 }
@@ -226,5 +229,18 @@ fn flatten(
     match full {
         Ok(res) => res,
         Err(e) => Err(Error::OneshotRecv(e)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn worker_result_is_discarded_after_stream_shutdown() {
+        let (result_tx, result_rx) = tokio::sync::oneshot::channel();
+        drop(result_rx);
+
+        report_thread_result(result_tx, Err(Error::SenderClosed));
     }
 }
